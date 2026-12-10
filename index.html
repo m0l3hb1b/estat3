@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Estat3.00 · Try to sell this plot twice</title>
+<style>
+:root{--sand:#f4ead8;--ink:#1d1a16;--gold:#a8741a;--ok:#1f7a4d;--bad:#b3261e;--muted:#6b6257;--card:#fffaf1;--line:#e3d5bb}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--sand);color:var(--ink)}
+main{max-width:460px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:24px;margin:0;letter-spacing:.5px}
+.tag-line{margin:4px 0 0;color:var(--muted);font-size:15px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;margin-top:16px}
+.row{display:flex;justify-content:space-between;align-items:baseline}
+.code{font-size:13px;color:var(--muted)}
+.status{font-size:26px;font-weight:700;margin:12px 0 0}
+.timer{font-size:56px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1;min-height:62px}
+.sub{color:var(--muted);font-size:14px;min-height:20px;margin:4px 0 0}
+button{width:100%;padding:16px;border-radius:12px;border:0;font-size:18px;font-weight:700;margin-top:12px;cursor:pointer}
+#reserve{background:var(--ink);color:#fff}
+#sell{background:var(--gold);color:#fff}
+button:disabled{opacity:.3;cursor:not-allowed}
+.banner{display:none;border-radius:12px;padding:12px 14px;margin-top:14px;font-weight:600;font-size:15px}
+.banner.bad{display:block;background:#fbe4e2;color:var(--bad)}
+.banner.ok{display:block;background:#dff1e7;color:var(--ok)}
+.banner.info{display:block;background:#efe6d5;color:var(--muted)}
+.state-mine .status{color:var(--ok)}
+.state-other .status{color:var(--bad)}
+ol{list-style:none;padding:0;margin:8px 0 0}
+li{display:flex;justify-content:space-between;gap:8px;font-size:14px;padding:9px 0;border-bottom:1px solid #eee2cc}
+.out{font-weight:700}
+.out.reserved{color:var(--ok)}.out.refused{color:var(--bad)}.out.already_yours{color:var(--muted)}
+footer{font-size:12px;color:var(--muted);margin-top:18px;text-align:center}
+</style>
+</head>
+<body>
+<main>
+  <h1>Estat3.00</h1>
+  <p class="tag-line">Try to sell this plot twice.</p>
+
+  <section class="card" id="card">
+    <div class="row"><strong id="label">Your demo plot</strong><span class="code" id="code"></span></div>
+    <div class="status" id="status">Loading…</div>
+    <div class="timer" id="timer"></div>
+    <div class="sub" id="sub"></div>
+    <button id="reserve" disabled>Reserve</button>
+    <button id="sell" disabled>Sell again to a second buyer</button>
+    <div class="banner" id="banner"></div>
+  </section>
+
+  <section class="card">
+    <strong>History of this plot</strong>
+    <p class="sub">Every attempt is recorded. Nothing can be edited or deleted.</p>
+    <ol id="history"></ol>
+  </section>
+
+  <footer>Times come from the database clock, not your phone.</footer>
+</main>
+
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const C = window.ESTAT || {};
+const $ = id => document.getElementById(id);
+
+function rid() {
+  try { return crypto.randomUUID().replace(/-/g, ''); }
+  catch (e) { return (Date.now().toString(16) + Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2)).slice(0, 32); }
+}
+function stored(key) {
+  try {
+    let v = localStorage.getItem(key);
+    if (!v) { v = rid(); localStorage.setItem(key, v); }
+    return v;
+  } catch (e) { return rid(); }
+}
+
+const me = stored('estat_vid');
+const rival = 'rival-' + stored('estat_rival').slice(0, 12);
+const params = new URLSearchParams(location.search);
+const plot = params.get('plot') || ('p-' + me.slice(0, 12));
+const isJury = plot === C.JURY_PLOT;
+
+$('label').textContent = isJury ? 'Jury plot' : 'Your demo plot';
+$('code').textContent = isJury ? 'Shared on stage' : 'Plot ' + plot.slice(-4).toUpperCase();
+
+let db = null, endAt = 0, timerId = null, held = false, busy = false;
+
+function banner(kind, text) { const b = $('banner'); b.className = 'banner ' + kind; b.textContent = text; }
+function clearBanner() { $('banner').className = 'banner'; }
+function who(b) {
+  if (b === me) return 'You';
+  if (b && b.startsWith('rival-')) return 'Second buyer';
+  if (b && b.startsWith('stage-')) return 'Jury';
+  return 'Another buyer';
+}
+function fmt(s) { return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+
+function render(state, secs) {
+  $('card').className = 'card state-' + state;
+  $('reserve').disabled = busy || state !== 'free';
+  $('sell').disabled = busy || state !== 'mine';
+  if (state === 'free') {
+    $('status').textContent = 'Free';
+    $('timer').textContent = '';
+    $('sub').textContent = 'Nobody holds this plot right now.';
+    clearInterval(timerId); timerId = null;
+    return;
+  }
+  if (state === 'mine') {
+    $('status').textContent = 'Reserved by you';
+    $('sub').textContent = 'Now try to sell it to a second buyer.';
+  } else {
+    $('status').textContent = 'Reserved by another buyer';
+    $('sub').textContent = 'Nobody else can reserve it until the hold ends.';
+  }
+  startTimer(secs);
+}
+
+function startTimer(secs) {
+  endAt = performance.now() + secs * 1000;
+  clearInterval(timerId);
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((endAt - performance.now()) / 1000));
+    $('timer').textContent = fmt(left);
+    if (left <= 0) { clearInterval(timerId); timerId = null; onExpire(); }
+  };
+  tick();
+  timerId = setInterval(tick, 250);
+}
+
+async function onExpire() {
+  await refresh();
+  if (!held) banner('info', 'Hold expired. The plot is free again.');
+}
+
+async function refresh() {
+  const { data, error } = await db.from('plot_status')
+    .select('held,seconds_left,holder').eq('plot_id', plot).maybeSingle();
+  if (error) { banner('bad', 'Service unavailable. Try again in a moment.'); return; }
+  held = !!(data && data.held);
+  if (!held) render('free');
+  else render(data.holder === me ? 'mine' : 'other', data.seconds_left);
+  loadHistory();
+}
+
+async function attempt(buyer) {
+  busy = true;
+  $('reserve').disabled = true; $('sell').disabled = true;
+  const { data, error } = await db.rpc('reserve_plot', { p_plot: plot, p_buyer: buyer });
+  busy = false;
+  if (error || !data || !data[0]) { banner('bad', 'Service unavailable. Nothing was reserved.'); await refresh(); return; }
+  const r = data[0];
+  held = r.seconds_left > 0;
+  if (r.outcome === 'reserved') {
+    banner('ok', buyer === me ? 'Reserved. The plot is held for 60 seconds.' : 'The second buyer reserved it.');
+  } else if (r.outcome === 'refused') {
+    banner('bad', buyer === me
+      ? 'Refused. Another buyer already holds this plot.'
+      : 'Second buyer refused. This plot is already reserved, so it cannot be sold twice.');
+  } else {
+    banner('info', 'Already yours. The hold was not extended.');
+  }
+  if (held) render(r.holder === me ? 'mine' : 'other', r.seconds_left);
+  else render('free');
+  loadHistory();
+}
+
+async function loadHistory() {
+  const { data, error } = await db.from('attempts')
+    .select('buyer,outcome,at').eq('plot_id', plot)
+    .order('id', { ascending: false }).limit(10);
+  if (error) return;
+  const ol = $('history');
+  ol.textContent = '';
+  if (!data.length) {
+    const li = document.createElement('li'); li.textContent = 'No attempts yet.'; ol.appendChild(li); return;
+  }
+  const names = { reserved: 'Reserved', refused: 'Refused', already_yours: 'Already yours' };
+  for (const a of data) {
+    const li = document.createElement('li');
+    const left = document.createElement('span');
+    left.textContent = who(a.buyer) + ' · ' + new Date(a.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const right = document.createElement('span');
+    right.className = 'out ' + a.outcome;
+    right.textContent = names[a.outcome] || a.outcome;
+    li.append(left, right);
+    ol.appendChild(li);
+  }
+}
+
+if (!C.SUPABASE_URL || C.SUPABASE_URL.indexOf('PASTE') === 0 || !window.supabase) {
+  $('status').textContent = 'Not connected';
+  $('sub').textContent = 'The Supabase URL and anon key are missing from config.js.';
+} else {
+  db = window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_ANON_KEY, { auth: { persistSession: false } });
+  $('reserve').onclick = () => { clearBanner(); attempt(me); };
+  $('sell').onclick = () => attempt(rival);
+  refresh();
+}
+</script>
+</body>
+</html>
