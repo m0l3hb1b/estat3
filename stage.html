@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Estat3.00 · Stage</title>
+<style>
+:root{--bg:#14110d;--card:#1e1a14;--line:#3a3226;--text:#f4ead8;--muted:#a89a84;--gold:#d4a24a;--ok:#4cc38a;--bad:#ff6b5e}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text)}
+main{max-width:1200px;margin:0 auto;padding:24px;display:grid;grid-template-columns:1.1fr 1fr;gap:20px}
+@media (max-width:860px){main{grid-template-columns:1fr}}
+header{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center}
+h1{margin:0;font-size:30px}
+.tag-line{color:var(--muted);margin:4px 0 0}
+.live{font-size:14px;padding:6px 12px;border-radius:999px;border:1px solid var(--line)}
+.live.on{color:var(--ok);border-color:var(--ok)}
+.live.off{color:var(--gold);border-color:var(--gold)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px}
+.status{font-size:40px;font-weight:800;margin:6px 0 0}
+.timer{font-size:96px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.05;min-height:100px}
+.sub{color:var(--muted);font-size:16px;min-height:22px}
+.mine .status{color:var(--ok)} .other .status{color:var(--bad)}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}
+button{padding:18px;border-radius:14px;border:0;font-size:20px;font-weight:800;cursor:pointer}
+#reserve{background:var(--text);color:var(--bg)}
+#sell{background:var(--gold);color:var(--bg)}
+button:disabled{opacity:.3;cursor:not-allowed}
+.banner{display:none;border-radius:12px;padding:14px;margin-top:14px;font-weight:700;font-size:18px}
+.banner.bad{display:block;background:#3d1714;color:var(--bad)}
+.banner.ok{display:block;background:#123224;color:var(--ok)}
+.banner.info{display:block;background:#2a241b;color:var(--muted)}
+.stats{display:flex;gap:16px;align-items:center;margin-top:18px}
+.count{font-size:44px;font-weight:800;color:var(--bad)}
+#qr{background:#fff;padding:8px;border-radius:10px;margin-left:auto}
+ol{list-style:none;padding:0;margin:10px 0 0}
+li{display:grid;grid-template-columns:1fr auto;gap:8px;padding:10px 0;border-bottom:1px solid var(--line);font-size:17px}
+.meta{color:var(--muted);font-size:14px}
+.out{font-weight:800}
+.out.reserved{color:var(--ok)}.out.refused{color:var(--bad)}.out.already_yours{color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Estat3.00</h1><p class="tag-line">Try to sell this plot twice.</p></div>
+    <span class="live off" id="live">Connecting…</span>
+  </header>
+
+  <section class="card" id="card">
+    <strong>Jury plot</strong>
+    <div class="status" id="status">Loading…</div>
+    <div class="timer" id="timer"></div>
+    <div class="sub" id="sub"></div>
+    <div class="btns">
+      <button id="reserve" disabled>Reserve</button>
+      <button id="sell" disabled>Sell again</button>
+    </div>
+    <div class="banner" id="banner"></div>
+    <div class="stats">
+      <div><div class="count" id="count">0</div><div class="meta">sales refused today</div></div>
+      <div id="qr" title="Scan to get your own plot"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <strong>Live ledger</strong>
+    <div class="meta">Every attempt, on every plot. Append-only.</div>
+    <ol id="feed"></ol>
+  </section>
+</main>
+
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const C = window.ESTAT || {};
+const $ = id => document.getElementById(id);
+const plot = C.JURY_PLOT || 'jury';
+
+function rid() {
+  try { return crypto.randomUUID().replace(/-/g, ''); }
+  catch (e) { return (Date.now().toString(16) + Math.random().toString(16).slice(2)).slice(0, 24); }
+}
+let sid;
+try { sid = localStorage.getItem('estat_stage') || rid(); localStorage.setItem('estat_stage', sid); } catch (e) { sid = rid(); }
+const me = 'stage-' + sid.slice(0, 12);
+const rival = 'rival-stage';
+
+let db = null, endAt = 0, timerId = null, held = false, busy = false, pollId = null, debounce = null;
+
+function banner(kind, text) { const b = $('banner'); b.className = 'banner ' + kind; b.textContent = text; }
+function fmt(s) { return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+function who(b) {
+  if (b === me || (b && b.startsWith('stage-'))) return 'Jury';
+  if (b && b.startsWith('rival-')) return 'Second buyer';
+  return 'Visitor ' + (b || '').slice(-4).toUpperCase();
+}
+function plotName(p) { return p === plot ? 'Jury plot' : 'Plot ' + p.slice(-4).toUpperCase(); }
+
+try { new QRCode($('qr'), { text: location.origin + '/', width: 120, height: 120 }); } catch (e) { $('qr').style.display = 'none'; }
+
+function render(state, secs) {
+  $('card').className = 'card ' + state;
+  $('reserve').disabled = busy || state !== 'free';
+  $('sell').disabled = busy || state !== 'mine';
+  if (state === 'free') {
+    $('status').textContent = 'Free'; $('timer').textContent = '';
+    $('sub').textContent = 'Tap Reserve to lock it for 60 seconds.';
+    clearInterval(timerId); timerId = null; return;
+  }
+  $('status').textContent = state === 'mine' ? 'Reserved by the jury' : 'Reserved by someone in the room';
+  $('sub').textContent = 'Now try to sell it again.';
+  endAt = performance.now() + secs * 1000;
+  clearInterval(timerId);
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((endAt - performance.now()) / 1000));
+    $('timer').textContent = fmt(left);
+    if (left <= 0) { clearInterval(timerId); timerId = null; refreshJury(true); }
+  };
+  tick(); timerId = setInterval(tick, 250);
+}
+
+async function refreshJury(fromExpiry) {
+  const { data, error } = await db.from('plot_status').select('held,seconds_left,holder').eq('plot_id', plot).maybeSingle();
+  if (error) { banner('bad', 'Database unreachable. Retrying.'); return; }
+  held = !!(data && data.held);
+  if (!held) { render('free'); if (fromExpiry) banner('info', 'Hold expired. The plot is free again.'); }
+  else render(data.holder && data.holder.startsWith('stage-') ? 'mine' : 'other', data.seconds_left);
+}
+
+async function refreshFeed() {
+  const { data, error } = await db.from('attempts').select('plot_id,buyer,outcome,at').order('id', { ascending: false }).limit(12);
+  if (error) return;
+  const names = { reserved: 'Reserved', refused: 'Refused', already_yours: 'Already yours' };
+  const ol = $('feed'); ol.textContent = '';
+  for (const a of data) {
+    const li = document.createElement('li');
+    const left = document.createElement('div');
+    const top = document.createElement('div'); top.textContent = who(a.buyer) + ' → ' + plotName(a.plot_id);
+    const meta = document.createElement('div'); meta.className = 'meta';
+    meta.textContent = new Date(a.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    left.append(top, meta);
+    const right = document.createElement('div'); right.className = 'out ' + a.outcome; right.textContent = names[a.outcome] || a.outcome;
+    li.append(left, right); ol.appendChild(li);
+  }
+}
+
+async function refreshCount() {
+  const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+  const { count, error } = await db.from('attempts').select('id', { count: 'exact', head: true })
+    .eq('outcome', 'refused').gte('at', midnight.toISOString());
+  if (!error && count != null) $('count').textContent = count;
+}
+
+function refreshAll() { refreshFeed(); refreshCount(); }
+function scheduleRefresh(juryToo) {
+  clearTimeout(debounce);
+  debounce = setTimeout(() => { refreshAll(); if (juryToo) refreshJury(false); }, 400);
+}
+
+function setLive(on) {
+  $('live').className = 'live ' + (on ? 'on' : 'off');
+  $('live').textContent = on ? 'Live' : 'Live paused · refreshing every 3s';
+  if (on) { clearInterval(pollId); pollId = null; }
+  else if (!pollId) { pollId = setInterval(() => { refreshAll(); refreshJury(false); }, 3000); }
+}
+
+async function attempt(buyer) {
+  busy = true; $('reserve').disabled = true; $('sell').disabled = true;
+  const { data, error } = await db.rpc('reserve_plot', { p_plot: plot, p_buyer: buyer });
+  busy = false;
+  if (error || !data || !data[0]) { banner('bad', 'Service unavailable. Nothing was reserved.'); refreshJury(false); return; }
+  const r = data[0];
+  if (r.outcome === 'reserved') banner('ok', buyer === me ? 'Reserved for 60 seconds.' : 'The second buyer reserved it.');
+  else if (r.outcome === 'refused') banner('bad', buyer === rival ? 'Second buyer refused. This plot cannot be sold twice.' : 'Refused. Someone already holds this plot.');
+  else banner('info', 'Already held by the jury. Not extended.');
+  held = r.seconds_left > 0;
+  if (held) render(r.holder && r.holder.startsWith('stage-') ? 'mine' : 'other', r.seconds_left); else render('free');
+  refreshAll();
+}
+
+if (!C.SUPABASE_URL || C.SUPABASE_URL.indexOf('PASTE') === 0 || !window.supabase) {
+  $('status').textContent = 'Not connected';
+  $('sub').textContent = 'The Supabase URL and anon key are missing from config.js.';
+} else {
+  db = window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_ANON_KEY, { auth: { persistSession: false } });
+  $('reserve').onclick = () => attempt(me);
+  $('sell').onclick = () => attempt(rival);
+  setLive(false);
+  refreshJury(false); refreshAll();
+  db.channel('ledger')
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'attempts' }, payload => {
+      scheduleRefresh(payload.new && payload.new.plot_id === plot);
+    })
+    .subscribe(status => {
+      if (status === 'SUBSCRIBED') setLive(true);
+      else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') setLive(false);
+    });
+}
+</script>
+</body>
+</html>
